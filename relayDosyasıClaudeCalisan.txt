@@ -1,0 +1,217 @@
+const net = require('net');
+
+const clients = new Map(); // ID -> Broadcaster Socket
+const viewers = new Map(); // ID -> Set of Viewer Sockets
+
+// --- YARDIMCI FONKSÝYONLAR ---
+function isValidId(id) {
+    return /^[a-zA-Z0-9-_]{3,100}$/.test(id); 
+}
+
+function notifyDisconnection(id, isViewer = false) {
+    if (isViewer) {
+        const searchId = id.endsWith('_DATA') ? id.replace('_DATA', '') : id;
+        const broadcaster = clients.get(searchId) || clients.get(searchId + '_DATA');
+        if (broadcaster?.writable) {
+            broadcaster.write("VIEWER_LEFT\n");
+        }
+    } else {
+        const viewerSet = viewers.get(id) || viewers.get(id + '_DATA');
+        if (viewerSet) {
+            viewerSet.forEach(v => {
+                if (v.writable) v.write("BROADCASTER_LEFT\n");
+                v.destroy();
+            });
+            viewers.delete(id);
+            viewers.delete(id + '_DATA');
+        }
+    }
+}
+
+// --- SUNUCU MANTIGI ---
+const server = net.createServer((socket) => {
+    socket.setKeepAlive(true, 5000);
+    socket.setNoDelay(true);
+
+    socket.on('data', (data) => {
+        try {
+            let payload = data;
+
+            // --- KAYIT ÝÞLEMÝ ---
+            if (!socket.isRegistered) {
+                const str = data.toString('utf8', 0, Math.min(data.length, 200));
+                const newlineIndex = str.indexOf('\n');
+
+                if (newlineIndex !== -1 && str.startsWith('REG:')) {
+                    const regLine = str.substring(0, newlineIndex).trim().replace(/\r/g, '');
+                    const parts = regLine.split(':');
+
+                    if (parts.length !== 3) {
+                        socket.write("ERROR:INVALID_FORMAT\n");
+                        socket.destroy();
+                        return;
+                    }
+
+                    const id = parts[1];
+                    const isViewer = parts[2] === 'V';
+
+                    if (!isValidId(id)) {
+                        socket.write("ERROR:INVALID_ID\n");
+                        socket.destroy();
+                        return;
+                    }
+
+                    // --- ÝZLEYÝCÝ KAYDI (VIEWER) ---
+                    if (isViewer) {
+                        if (!viewers.has(id)) {
+                            viewers.set(id, new Set());
+                        }
+                        viewers.get(id).add(socket);
+
+                        socket.targetId = id;
+                        socket.isRegistered = true;
+
+                        const searchId = id.endsWith('_DATA') ? id.replace('_DATA', '') : id;
+                        const broadcasterDataId = searchId + '_DATA';
+                        const broadcaster = clients.get(id) || clients.get(searchId) || clients.get(broadcasterDataId);
+
+                        if (broadcaster?.writable) {
+                            broadcaster.write("VIEWER_JOINED\n");
+                            socket.write("SUCCESS\n");
+                            console.log(`[+] Ýzleyici ${id} baðlandý (Toplam: ${viewers.get(id).size})`);
+                        } else {
+                            socket.write("WAITING_FOR_BROADCASTER\n");
+                            console.log(`[?] Ýzleyici ${id} yayýncýyý bekliyor...`);
+                        }
+                    } 
+                    // --- YAYINCI KAYDI (BROADCASTER) ---
+                    else {
+                        // ?? LOCAL TEST DÜZELTMESÝ: Eski soket kalýntýsý varsa temizle (kilitlenmeyi önler)
+                        if (clients.has(id)) {
+                            const oldSocket = clients.get(id);
+                            if (oldSocket !== socket) {
+                                try { oldSocket.destroy(); } catch (e) {}
+                            }
+                        }
+
+                        clients.set(id, socket);
+                        socket.myId = id;
+                        socket.isRegistered = true;
+                        socket.write("SUCCESS\n");
+
+                        // Bekleyen izleyicilere haber ver
+                        const searchId = id.endsWith('_DATA') ? id.replace('_DATA', '') : id;
+                        const viewerSet = viewers.get(id) || viewers.get(searchId) || viewers.get(searchId + '_DATA');
+                        
+                        if (viewerSet) {
+                            viewerSet.forEach(v => {
+                                if (v.writable && !v.destroyed) {
+                                    v.write("BROADCASTER_CONNECTED\n");
+                                    v.write("SUCCESS\n");
+                                }
+                            });
+                        }
+
+                        console.log(`[+] Yayýncý ${id} aktifleþti`);
+                    }
+
+                    // Kayýt satýrýndan sonra ayný TCP paketinde gelen piksel/veri kýsmýný ayýr
+                    const headerLength = Buffer.byteLength(str.substring(0, newlineIndex + 1));
+                    if (data.length > headerLength) {
+                        payload = data.slice(headerLength);
+                    } else {
+                        return;
+                    }
+                } else {
+                    socket.write("ERROR:NOT_REGISTERED\n");
+                    socket.destroy();
+                    return;
+                }
+            }
+
+            // --- VERÝ VE SÝNYAL RÖLELEME (RELAY) ---
+            
+            // 1. Yayýncý -> Ýzleyiciler (Görüntü Pikselleri & Ses)
+            if (socket.myId) {
+                const searchId = socket.myId.endsWith('_DATA') ? socket.myId.replace('_DATA', '') : socket.myId;
+                const viewerSet = viewers.get(socket.myId) || viewers.get(searchId) || viewers.get(searchId + '_DATA');
+
+                if (viewerSet) {
+                    viewerSet.forEach(viewer => {
+                        if (viewer && !viewer.destroyed && viewer.writable) {
+                            try {
+                                viewer.write(payload);
+                            } catch (writeErr) {
+                                console.error(`[!] Veri aktarým hatasý:`, writeErr.message);
+                            }
+                        }
+                    });
+                }
+            } 
+            // 2. Ýzleyici -> Yayýncý (Fare, Klavye, ACK Komutlarý)
+            else if (socket.targetId) {
+                const searchId = socket.targetId.endsWith('_DATA') ? socket.targetId.replace('_DATA', '') : socket.targetId;
+                const broadcasterDataId = searchId + '_DATA';
+                
+                // Öncelik tam eþleþmede, ardýndan fallback kanallarda
+                const broadcaster = clients.get(socket.targetId) || clients.get(searchId) || clients.get(broadcasterDataId);
+
+                if (broadcaster && !broadcaster.destroyed && broadcaster.writable) {
+                    try {
+                        broadcaster.write(payload);
+                    } catch (err) {
+                        console.error(`[!] Kontrol aktarým hatasý:`, err.message);
+                    }
+                }
+            }
+        } catch (err) {
+            console.error(`[?] Relay Hatasý:`, err.message);
+            socket.destroy();
+        }
+    });
+
+    socket.on('timeout', () => {
+        socket.destroy();
+    });
+
+    socket.on('error', (err) => {
+        if (err.code !== 'ECONNRESET') {
+            console.error(`[?] Socket Hatasý:`, err.message);
+        }
+        socket.destroy();
+    });
+
+    socket.on('close', () => {
+        if (socket.myId) {
+            console.log(`[-] Yayýncý ${socket.myId} ayrýldý`);
+            notifyDisconnection(socket.myId, false);
+            clients.delete(socket.myId);
+        }
+        if (socket.targetId) {
+            const searchId = socket.targetId.endsWith('_DATA') ? socket.targetId.replace('_DATA', '') : socket.targetId;
+            const viewerSet = viewers.get(socket.targetId) || viewers.get(searchId) || viewers.get(searchId + '_DATA');
+            
+            if (viewerSet) {
+                viewerSet.delete(socket);
+                console.log(`[-] Ýzleyici ayrýldý (Kalan: ${viewerSet.size})`);
+                if (viewerSet.size === 0) {
+                    viewers.delete(socket.targetId);
+                    viewers.delete(searchId);
+                    viewers.delete(searchId + '_DATA');
+                }
+                notifyDisconnection(socket.targetId, true);
+            }
+        }
+    });
+});
+
+server.on('error', (err) => {
+    console.error('[-] Sunucu Kritik Hatasý:', err);
+    process.exit(1);
+});
+
+server.listen(9000, '0.0.0.0', () => {
+    console.log('?? SkyDesk Relay Server - Enterprise Edition [2026]');
+    console.log('?? Port: 9000');
+    console.log('?? Durum: Aktif ve Ýstekleri Dinliyor...\n');
+});
