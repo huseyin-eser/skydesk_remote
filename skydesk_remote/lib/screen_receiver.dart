@@ -1,20 +1,28 @@
-import 'dart:io';
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
-import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:flutter/gestures.dart';
-import 'constants.dart';
 
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+
+import 'constants.dart';
+import 'native_bridge.dart';
+import 'protocol.dart';
+
+/// İzleyici tarafı: uzak ekranı gösterir, fare/klavye olaylarını gönderir,
+/// gelen sesi çalar.
 class ScreenReceiver extends StatefulWidget {
   final Socket socket;
   final String targetId;
+  final String token;
 
   const ScreenReceiver({
     super.key,
     required this.socket,
     required this.targetId,
+    required this.token,
   });
 
   @override
@@ -22,7 +30,13 @@ class ScreenReceiver extends StatefulWidget {
 }
 
 class _ScreenReceiverState extends State<ScreenReceiver> {
+  static const int _maxControlLine = 4096;
+
+  final SkyDeskEngine _engine = SkyDeskEngine();
+
   Socket? _dataSocket;
+  Timer? _reconnectTimer;
+  bool _disposed = false;
   ui.Image? _currentFrame;
 
   int _fpsCount = 0;
@@ -35,7 +49,6 @@ class _ScreenReceiverState extends State<ScreenReceiver> {
   int _frameWidth = 0;
   int _frameHeight = 0;
   bool _isProcessing = false;
-  int _lastCaptureTimestamp = 0;
 
   final FocusNode _focusNode = FocusNode();
   bool _isLeftMouseDown = false;
@@ -47,7 +60,6 @@ class _ScreenReceiverState extends State<ScreenReceiver> {
   @override
   void initState() {
     super.initState();
-    debugPrint("🚀 [RECEIVER] ScreenReceiver başlatıldı. Target ID: ${widget.targetId}");
     _connectDataChannel();
     _startFpsCounter();
     _listenControlChannel();
@@ -55,7 +67,11 @@ class _ScreenReceiverState extends State<ScreenReceiver> {
 
   void _listenControlChannel() {
     widget.socket.listen((data) {
-      _remoteControlBuffer += utf8Decode(data);
+      _remoteControlBuffer += latin1.decode(data);
+      if (_remoteControlBuffer.length > _maxControlLine && !_remoteControlBuffer.contains('\n')) {
+        _remoteControlBuffer = "";
+        return;
+      }
       int idx;
       while ((idx = _remoteControlBuffer.indexOf('\n')) != -1) {
         final line = _remoteControlBuffer.substring(0, idx).trim();
@@ -64,11 +80,11 @@ class _ScreenReceiverState extends State<ScreenReceiver> {
 
         if (line == "BROADCASTER_LEFT" || line == "STOP_STREAM") {
           _endSession(showMessage: "Yayıncı bağlantıyı sonlandırdı.");
+        } else if (line.startsWith("ERROR:")) {
+          _endSession(showMessage: _errorMessage(line.substring(6)));
         } else if (line.startsWith("MIC_STATE:")) {
           final val = line.split(':').last;
-          if (mounted) {
-            setState(() => _remoteMicOn = val == "1");
-          }
+          if (mounted) setState(() => _remoteMicOn = val == "1");
         }
       }
     }, onDone: () {
@@ -78,11 +94,16 @@ class _ScreenReceiverState extends State<ScreenReceiver> {
     });
   }
 
-  String utf8Decode(Uint8List data) {
-    try {
-      return String.fromCharCodes(data);
-    } catch (_) {
-      return "";
+  static String _errorMessage(String code) {
+    switch (code) {
+      case "AUTH_FAILED":
+        return "Parola yanlış.";
+      case "OFFLINE":
+        return "Bu ID ile şu anda yayın yapan bir cihaz yok.";
+      case "RATE_LIMITED":
+        return "Çok fazla hatalı deneme. Lütfen birkaç dakika sonra tekrar deneyin.";
+      default:
+        return "Sunucu bağlantıyı reddetti ($code).";
     }
   }
 
@@ -97,30 +118,58 @@ class _ScreenReceiverState extends State<ScreenReceiver> {
     });
   }
 
-  void _connectDataChannel() async {
+  Future<void> _connectDataChannel() async {
+    if (_disposed) return;
+    Socket socket;
     try {
-      _dataSocket = await Socket.connect(AppConstants.serverIp, AppConstants.serverPort);
-      _dataSocket!.setOption(SocketOption.tcpNoDelay, true);
-
-      String regCommand = "REG:${widget.targetId}_DATA:V\n";
-      _dataSocket!.write(regCommand);
-      await _dataSocket!.flush();
-
-      _dataSocket!.listen(
-        (Uint8List chunk) {
-          _handleIncomingChunk(chunk);
-        },
-        onError: (e) => _reconnect(),
-        onDone: () => _reconnect(),
-      );
+      socket = await Socket.connect(AppConstants.serverIp, AppConstants.serverPort,
+          timeout: const Duration(seconds: 10));
     } catch (e) {
-      Future.delayed(AppConstants.reconnectDelay, _connectDataChannel);
+      _scheduleReconnect();
+      return;
     }
+    if (_disposed) {
+      socket.destroy();
+      return;
+    }
+
+    socket.setOption(SocketOption.tcpNoDelay, true);
+    _dataSocket = socket;
+    _builder.clear();
+    _leftover = Uint8List(0);
+
+    socket.write("REG:${widget.targetId}_DATA:V:${widget.token}\n");
+
+    socket.listen(
+      (Uint8List chunk) {
+        if (!identical(socket, _dataSocket)) return;
+        _builder.add(chunk);
+        _processBuffer();
+      },
+      onError: (_) => _handleDataFailure(socket),
+      onDone: () => _handleDataFailure(socket),
+      cancelOnError: true,
+    );
   }
 
-  void _handleIncomingChunk(Uint8List chunk) {
-    _builder.add(chunk);
-    _processBuffer();
+  /// Yalnızca hâlâ geçerli olan veri soketi koptuysa yeniden bağlanır.
+  void _handleDataFailure(Socket failed) {
+    failed.destroy();
+    if (!identical(failed, _dataSocket)) return;
+    _dataSocket = null;
+    _scheduleReconnect();
+  }
+
+  void _scheduleReconnect() {
+    if (_disposed || _isEnding) return;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = Timer(AppConstants.reconnectDelay, _connectDataChannel);
+  }
+
+  void _sendAck() {
+    try {
+      _dataSocket?.write("ACK\n");
+    } catch (_) {}
   }
 
   Future<void> _processBuffer() async {
@@ -128,7 +177,7 @@ class _ScreenReceiverState extends State<ScreenReceiver> {
     _isProcessing = true;
 
     try {
-      while (true) {
+      while (!_disposed) {
         if (_builder.length > 0) {
           final Uint8List newBytes = _builder.takeBytes();
           if (_leftover.isEmpty) {
@@ -141,40 +190,46 @@ class _ScreenReceiverState extends State<ScreenReceiver> {
           }
         }
 
-        if (_leftover.length < 17) break;
+        if (_leftover.length < Packet.headerSize) break;
 
-        final byteData = ByteData.sublistView(_leftover, 0, 17);
-        final int type = byteData.getUint8(0);
+        final header = ByteData.sublistView(_leftover, 0, Packet.headerSize);
+        final int type = header.getUint8(0);
+        final int size = header.getUint32(1, Endian.big);
 
-        if (type != 2) {
+        // Bilinmeyen bayt (ör. relay'in metin cevapları): bir bayt kaydırıp senkronu yeniden bul
+        if ((type != Packet.typeVideo && type != Packet.typeAudio) ||
+            size <= 0 ||
+            size > AppConstants.maxBufferSize) {
           _leftover = _leftover.sublist(1);
           continue;
         }
 
-        final int frameSize = byteData.getUint32(1, Endian.big);
-        final int w = byteData.getUint16(5, Endian.big);
-        final int h = byteData.getUint16(7, Endian.big);
-        final int ts = byteData.getInt64(9, Endian.big);
+        final int total = Packet.headerSize + size;
+        if (_leftover.length < total) break;
 
-        if (frameSize <= 0 || frameSize > AppConstants.maxBufferSize) {
-          _leftover = _leftover.sublist(1);
+        final Uint8List body = _leftover.sublist(Packet.headerSize, total);
+        _leftover = _leftover.sublist(total);
+
+        if (type == Packet.typeAudio) {
+          final sampleRate = header.getUint32(5, Endian.big);
+          final channels = header.getUint8(9);
+          if (sampleRate > 0 && sampleRate <= 384000 && (channels == 1 || channels == 2) && body.length.isEven) {
+            _engine.playAudio(body, sampleRate, channels);
+          }
           continue;
         }
 
-        final int totalFrameLen = 17 + frameSize;
-        if (_leftover.length < totalFrameLen) break;
-
-        final Uint8List pixelData = _leftover.sublist(17, totalFrameLen);
-        _leftover = _leftover.sublist(totalFrameLen);
-
-        if (_peekHasCompleteFrame(_leftover)) {
-          _dataSocket?.write("ACK\n");
+        // Arkada daha yeni bir kare hazırsa bunu atla (gecikmeyi düşür)
+        if (_hasCompleteVideoFrame(_leftover)) {
+          _sendAck();
           continue;
         }
 
+        final int w = header.getUint16(5, Endian.big);
+        final int h = header.getUint16(7, Endian.big);
         _frameWidth = w;
         _frameHeight = h;
-        await _renderPixels(pixelData, w, h, ts);
+        await _renderPixels(body);
       }
     } catch (e) {
       debugPrint("Buffer işleme hatası: $e");
@@ -183,21 +238,20 @@ class _ScreenReceiverState extends State<ScreenReceiver> {
     }
   }
 
-  bool _peekHasCompleteFrame(Uint8List buffer) {
-    if (buffer.length < 17) return false;
-    final byteData = ByteData.sublistView(buffer, 0, 17);
-    final int type = byteData.getUint8(0);
-    if (type != 2) return false;
-    final int frameSize = byteData.getUint32(1, Endian.big);
-    if (frameSize <= 0 || frameSize > AppConstants.maxBufferSize) return false;
-    return buffer.length >= 17 + frameSize;
+  bool _hasCompleteVideoFrame(Uint8List buffer) {
+    if (buffer.length < Packet.headerSize) return false;
+    final header = ByteData.sublistView(buffer, 0, Packet.headerSize);
+    if (header.getUint8(0) != Packet.typeVideo) return false;
+    final int size = header.getUint32(1, Endian.big);
+    if (size <= 0 || size > AppConstants.maxBufferSize) return false;
+    return buffer.length >= Packet.headerSize + size;
   }
 
-  Future<void> _renderPixels(Uint8List jpegBytes, int width, int height, int captureTimestamp) async {
-    final sw = Stopwatch()..start();
+  Future<void> _renderPixels(Uint8List jpegBytes) async {
     try {
       final ui.Codec codec = await ui.instantiateImageCodec(jpegBytes);
       final ui.FrameInfo frameInfo = await codec.getNextFrame();
+      codec.dispose();
       final ui.Image frame = frameInfo.image;
 
       if (mounted) {
@@ -206,24 +260,13 @@ class _ScreenReceiverState extends State<ScreenReceiver> {
           _currentFrame = frame;
           _fpsCount++;
         });
-        _dataSocket?.write("ACK\n");
-        sw.stop();
-
-        final int endToEndLatency = DateTime.now().millisecondsSinceEpoch - captureTimestamp;
-        debugPrint("🖼️ [${DateTime.now().toIso8601String()}] Decode=${sw.elapsedMilliseconds}ms | 🌐 GECİKME=${endToEndLatency}ms");
+        _sendAck();
       } else {
         frame.dispose();
       }
     } catch (e) {
       debugPrint("JPEG decode hatası: $e");
-      _dataSocket?.write("ACK\n");
-    }
-  }
-
-  void _reconnect() {
-    _dataSocket?.destroy();
-    if (mounted) {
-      Future.delayed(AppConstants.reconnectDelay, _connectDataChannel);
+      _sendAck();
     }
   }
 
@@ -247,6 +290,7 @@ class _ScreenReceiverState extends State<ScreenReceiver> {
   void _endSession({String? showMessage}) {
     if (_isEnding) return;
     _isEnding = true;
+    _reconnectTimer?.cancel();
     if (mounted) {
       if (showMessage != null) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(showMessage)));
@@ -283,15 +327,14 @@ class _ScreenReceiverState extends State<ScreenReceiver> {
       return null;
     }
 
-    final double normX = (relX / renderWidth).clamp(0.0, 1.0);
-    final double normY = (relY / renderHeight).clamp(0.0, 1.0);
-    return Offset(normX, normY);
+    return Offset((relX / renderWidth).clamp(0.0, 1.0), (relY / renderHeight).clamp(0.0, 1.0));
   }
 
+  // Hem tuş basılıyken (move) hem de serbest gezinirken (hover) çağrılır.
   void _handlePointerMove(Offset localPos, Size widgetSize) {
     final norm = _normalizePosition(localPos, widgetSize);
     if (norm == null) return;
-    _sendControl("M_MOVE:${norm.dx.toStringAsFixed(5)}:${norm.dy.toStringAsFixed(5)}");
+    _sendControl(ControlCommand.mouseMove(norm.dx, norm.dy));
   }
 
   void _handlePointerDown(PointerDownEvent event, Size widgetSize) {
@@ -299,7 +342,7 @@ class _ScreenReceiverState extends State<ScreenReceiver> {
     final norm = _normalizePosition(event.localPosition, widgetSize);
     if (norm == null) return;
 
-    _sendControl("M_MOVE:${norm.dx.toStringAsFixed(5)}:${norm.dy.toStringAsFixed(5)}");
+    _sendControl(ControlCommand.mouseMove(norm.dx, norm.dy));
 
     if (event.buttons == kSecondaryMouseButton) {
       _sendControl("M_RIGHT:0");
@@ -326,46 +369,25 @@ class _ScreenReceiverState extends State<ScreenReceiver> {
     }
   }
 
-  static final Map<LogicalKeyboardKey, int> _controlKeyMap = {
-    LogicalKeyboardKey.backspace: 8,
-    LogicalKeyboardKey.tab: 9,
-    LogicalKeyboardKey.enter: 13,
-    LogicalKeyboardKey.escape: 27,
-    LogicalKeyboardKey.arrowLeft: 37,
-    LogicalKeyboardKey.arrowUp: 38,
-    LogicalKeyboardKey.arrowRight: 39,
-    LogicalKeyboardKey.arrowDown: 40,
-    LogicalKeyboardKey.delete: 46,
-    LogicalKeyboardKey.home: 36,
-    LogicalKeyboardKey.end: 35,
-    LogicalKeyboardKey.pageUp: 33,
-    LogicalKeyboardKey.pageDown: 34,
-  };
-
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent) return KeyEventResult.handled;
-
-    final vk = _controlKeyMap[event.logicalKey];
-    if (vk != null) {
-      _sendControl("KEY:$vk");
-      return KeyEventResult.handled;
+    final commands = KeyboardMapper.toCommands(event);
+    for (final c in commands) {
+      _sendControl(c);
     }
-
-    final char = event.character;
-    if (char != null && char.isNotEmpty) {
-      final code = char.codeUnitAt(0);
-      _sendControl("KEY:$code");
-      return KeyEventResult.handled;
-    }
-
-    return KeyEventResult.ignored;
+    // Uzak oturumdayken yerel kısayolların (Tab ile odak değişimi vb.) tetiklenmemesi için tüketilir
+    return KeyEventResult.handled;
   }
 
   @override
   void dispose() {
+    _disposed = true;
+    _isEnding = true;
     _fpsTimer?.cancel();
+    _reconnectTimer?.cancel();
     _currentFrame?.dispose();
     _dataSocket?.destroy();
+    _dataSocket = null;
+    _engine.stopAudioPlayback?.call();
     _focusNode.dispose();
     widget.socket.destroy();
     super.dispose();
@@ -386,6 +408,7 @@ class _ScreenReceiverState extends State<ScreenReceiver> {
             child: Listener(
               onPointerDown: (e) => _handlePointerDown(e, widgetSize),
               onPointerMove: (e) => _handlePointerMove(e.localPosition, widgetSize),
+              onPointerHover: (e) => _handlePointerMove(e.localPosition, widgetSize),
               onPointerUp: _handlePointerUp,
               onPointerSignal: _handlePointerSignal,
               behavior: HitTestBehavior.opaque,

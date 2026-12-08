@@ -10,6 +10,7 @@ target_link_libraries(skydesk_engine PRIVATE
     dxgi.lib 
     avrt.lib 
     ole32.lib
+    winmm.lib
 )
 
 # 3. Ana Uygulama Target'ı (skydesk_engine.cpp buradan kaldırıldı!)

@@ -37,7 +37,8 @@ dependencies:
   image: ^4.7.2
   shared_preferences: ^2.5.4
   flutter_pcm_sound: ^3.3.3
-  encrypt: ^5.0.3
+  crypto: ^3.0.6
+  path: ^1.9.0
 dev_dependencies:
   flutter_test:
     sdk: flutter

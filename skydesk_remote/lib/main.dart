@@ -1,13 +1,18 @@
-import 'package:flutter/material.dart';
-import 'package:window_manager/window_manager.dart';
-import 'dart:io';
-import 'native_bridge.dart';
-import 'screen_viewer.dart';
-import 'screen_receiver.dart';
-import 'constants.dart';
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:window_manager/window_manager.dart';
+
+import 'auth.dart';
+import 'constants.dart';
+import 'native_bridge.dart';
+import 'protocol.dart';
+import 'screen_receiver.dart';
+import 'screen_viewer.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -39,25 +44,36 @@ class DashboardScreen extends StatefulWidget {
 }
 
 class _DashboardScreenState extends State<DashboardScreen> {
+  static const int _maxControlLine = 4096;
+
   final SkyDeskEngine engine = SkyDeskEngine();
   bool isStreaming = false;
   bool isUserConnected = false;
-  bool _isProcessingConnection = false;
+  bool _isStarting = false;
+  bool _isConnecting = false;
   Socket? _socket;
   final TextEditingController _idController = TextEditingController();
+  final TextEditingController _passwordController = TextEditingController();
+  final FocusNode _passwordFocus = FocusNode();
   int _selectedIndex = 0;
   String _myId = "";
+  String _sessionPassword = "";
+  String _sessionToken = "";
   List<Map<String, dynamic>> _history = [];
   bool isMicOpen = false;
   String _controlTextBuffer = "";
 
-  final StreamController<void> _ackStreamController = StreamController<void>.broadcast();
-
   @override
   void initState() {
     super.initState();
-    _myId = "${(Platform.localHostname.hashCode.abs() % 900000000) + 100000000}";
+    _loadDeviceId();
     _loadHistory();
+  }
+
+  Future<void> _loadDeviceId() async {
+    final id = await SkyDeskAuth.loadOrCreateDeviceId();
+    if (!mounted) return;
+    setState(() => _myId = id);
   }
 
   Future<void> _loadHistory() async {
@@ -106,17 +122,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
     });
   }
 
-  bool _isValidId(String id) {
-    final regex = RegExp(r'^\d{9}$');
-    return regex.hasMatch(id);
-  }
+  bool _isValidId(String id) => RegExp(r'^\d{9}$').hasMatch(id);
 
-  // ✅ Mikrofonu değiştiren tek fonksiyon — hem yerel buton hem uzak komut bunu kullanır
+  // Sistem sesini açıp kapatan tek fonksiyon — hem yerel buton hem uzak komut bunu kullanır
   void _toggleMic({bool notifyRemote = true}) {
-    final bool newState = !isMicOpen;
+    bool newState = !isMicOpen;
 
     if (newState) {
-      engine.initializeAudioCapture?.call();
+      if (!engine.startAudioCapture()) {
+        newState = false;
+        _showError("Sistem sesi yakalanamadı.");
+      }
     } else {
       engine.triggerStopAudioCapture();
     }
@@ -136,153 +152,138 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   void _startSharing() async {
-    if (isStreaming) return;
+    if (isStreaming || _isStarting) return;
 
     if (!engine.isReady) {
       _showError("Hata: Native Engine (DLL) yüklü değil!");
       return;
     }
+    if (_myId.isEmpty) {
+      _showError("Cihaz kimliği henüz hazır değil, lütfen tekrar deneyin.");
+      return;
+    }
 
+    _isStarting = true;
     try {
-      int? initResult = engine.initializeCapture?.call();
-      debugPrint("🔌 [SKYDESK ENGINE] InitializeCapture sonucu: $initResult");
-
+      final int? initResult = engine.initializeCapture?.call();
       if (initResult != null && initResult != 0) {
         _showError("Masaüstü yakalama başlatılamadı. Hata Kodu: $initResult\n(Eğer RDP kullanıyorsanız fiziksel ekran gerekir.)");
         return;
       }
 
-      engine.setQualityScale?.call(0.85);
+      final password = SkyDeskAuth.generatePassword();
+      final token = SkyDeskAuth.relayToken(_myId, password);
 
-      _socket = await Socket.connect(AppConstants.serverIp, AppConstants.serverPort);
-      _socket!.setOption(SocketOption.tcpNoDelay, true);
+      final socket = await Socket.connect(AppConstants.serverIp, AppConstants.serverPort,
+          timeout: const Duration(seconds: 10));
+      if (!mounted) {
+        socket.destroy();
+        return;
+      }
+      socket.setOption(SocketOption.tcpNoDelay, true);
+      socket.write("REG:$_myId:B:$token\n");
 
-      _socket!.write("REG:$_myId:B\n");
-      await _socket!.flush();
+      _socket = socket;
+      _controlTextBuffer = "";
 
       setState(() {
+        _sessionPassword = password;
+        _sessionToken = token;
         isStreaming = true;
         isUserConnected = false;
       });
 
-      _socket!.listen((data) {
-        if (data.isEmpty) return;
-        try {
-          _controlTextBuffer += utf8.decode(data, allowMalformed: true);
-          int idx;
-          while ((idx = _controlTextBuffer.indexOf('\n')) != -1) {
-            final line = _controlTextBuffer.substring(0, idx).trim();
-            _controlTextBuffer = _controlTextBuffer.substring(idx + 1);
-
-            if (line.isEmpty) continue;
-
-            if (line == "ACK") {
-              _ackStreamController.add(null);
-              continue;
-            }
-
-            if (line == "VIEWER_JOINED" && !_isProcessingConnection) {
-              _isProcessingConnection = true;
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted) {
-                  setState(() => isUserConnected = true);
-                  _isProcessingConnection = false;
-                }
-              });
-              continue;
-            }
-            else if (line == "VIEWER_LEFT") {
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted) setState(() => isUserConnected = false);
-              });
-              continue;
-            }
-            else if (line == "BROADCASTER_LEFT" || line == "STOP_STREAM") {
-              _stopSharing();
-              break;
-            }
-            // ✅ Receiver'dan gelen mikrofon açma/kapama talebi
-            else if (line == "MIC_TOGGLE") {
-              _toggleMic();
-              continue;
-            }
-
-            int firstColon = line.indexOf(':');
-            if (firstColon == -1) continue;
-
-            String command = line.substring(0, firstColon);
-            String params = line.substring(firstColon + 1);
-            final parts = params.split(':');
-
-            switch (command) {
-              case "M_MOVE":
-                if (parts.length >= 2) {
-                  double? x = double.tryParse(parts[0]);
-                  double? y = double.tryParse(parts[1]);
-                  if (x != null && y != null) engine.moveMouse?.call(x, y);
-                }
-                break;
-              case "M_DOWN":
-                engine.leftMouseDown?.call();
-                break;
-              case "M_UP":
-                engine.leftMouseUp?.call();
-                break;
-              case "M_RIGHT":
-                engine.rightClick?.call();
-                break;
-              case "KEY":
-                if (parts.isNotEmpty) {
-                  int? code = int.tryParse(parts[0]);
-                  if (code != null) engine.sendKeyPress?.call(code);
-                }
-                break;
-              case "WHEEL":
-                if (parts.isNotEmpty) {
-                  int? delta = int.tryParse(parts[0]);
-                  if (delta != null) engine.mouseScroll?.call(delta);
-                }
-                break;
-            }
-          }
-        } catch (e) {
-          debugPrint("Kontrol hattı işleme hatası: $e");
-        }
-      },
-      onDone: () => _stopSharing(),
-      onError: (e) => _stopSharing());
-
+      socket.listen(
+        (data) => _onControlData(socket, data),
+        onDone: () => _onControlClosed(socket),
+        onError: (_) => _onControlClosed(socket),
+        cancelOnError: true,
+      );
     } catch (e) {
+      _showError("Sunucuya bağlanılamadı.");
       _stopSharing();
+    } finally {
+      _isStarting = false;
+    }
+  }
+
+  void _onControlClosed(Socket socket) {
+    if (identical(socket, _socket)) _stopSharing();
+  }
+
+  void _onControlData(Socket socket, List<int> data) {
+    if (!identical(socket, _socket) || data.isEmpty) return;
+    try {
+      _controlTextBuffer += utf8.decode(data, allowMalformed: true);
+      if (_controlTextBuffer.length > _maxControlLine && !_controlTextBuffer.contains('\n')) {
+        _controlTextBuffer = "";
+        return;
+      }
+      int idx;
+      while ((idx = _controlTextBuffer.indexOf('\n')) != -1) {
+        final line = _controlTextBuffer.substring(0, idx).trim();
+        _controlTextBuffer = _controlTextBuffer.substring(idx + 1);
+        if (line.isEmpty) continue;
+
+        if (line == "VIEWER_JOINED") {
+          if (mounted) setState(() => isUserConnected = true);
+        } else if (line == "VIEWER_LEFT") {
+          if (mounted) setState(() => isUserConnected = false);
+        } else if (line == "STOP_STREAM") {
+          _stopSharing();
+          return;
+        } else if (line.startsWith("ERROR:")) {
+          final code = line.substring(6);
+          _showError(code == "ID_IN_USE"
+              ? "Bu ID şu anda başka bir oturumda kullanılıyor."
+              : "Sunucu yayını reddetti ($code).");
+          _stopSharing();
+          return;
+        } else if (line == "MIC_TOGGLE") {
+          _toggleMic();
+        } else {
+          ControlCommand.execute(engine, line);
+        }
+      }
+    } catch (e) {
+      debugPrint("Kontrol hattı işleme hatası: $e");
     }
   }
 
   void _connectToRemote() async {
-    String targetId = _idController.text.trim();
+    if (_isConnecting) return;
+    final String targetId = _idController.text.trim();
+    final String password = SkyDeskAuth.normalizePassword(_passwordController.text);
 
     if (targetId.isEmpty) {
       _showError("Lütfen bir ID girin.");
       return;
     }
-
     if (!_isValidId(targetId)) {
       _showError("Geçersiz ID formatı. 9 haneli rakam olmalıdır.");
       return;
     }
+    if (password.isEmpty) {
+      _showError("Lütfen karşı tarafın ekranında görünen parolayı girin.");
+      _passwordFocus.requestFocus();
+      return;
+    }
 
+    _isConnecting = true;
     try {
-      Socket viewerSocket = await Socket.connect(AppConstants.serverIp, AppConstants.serverPort);
+      final token = SkyDeskAuth.relayToken(targetId, password);
+      final Socket viewerSocket = await Socket.connect(AppConstants.serverIp, AppConstants.serverPort,
+          timeout: const Duration(seconds: 10));
       viewerSocket.setOption(SocketOption.tcpNoDelay, true);
-
-      viewerSocket.write("REG:$targetId:V\n");
-      await viewerSocket.flush();
-
-      _addToHistory(targetId);
+      viewerSocket.write("REG:$targetId:V:$token\n");
 
       if (!mounted) {
         viewerSocket.destroy();
         return;
       }
+
+      _addToHistory(targetId);
+      _passwordController.clear();
 
       Navigator.push(
         context,
@@ -290,11 +291,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
           builder: (context) => ScreenReceiver(
             socket: viewerSocket,
             targetId: targetId,
+            token: token,
           ),
         ),
       );
     } catch (e) {
       _showError("Uzak cihaza bağlanılamadı.");
+    } finally {
+      _isConnecting = false;
     }
   }
 
@@ -303,13 +307,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
       engine.triggerStopAudioCapture();
       isMicOpen = false;
     }
-    if (_socket != null) {
-      _socket!.destroy();
-      _socket = null;
+    final socket = _socket;
+    _socket = null;
+    socket?.destroy();
+    if (mounted) {
+      setState(() {
+        isStreaming = false;
+        isUserConnected = false;
+        _sessionPassword = "";
+        _sessionToken = "";
+      });
     }
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) setState(() => isStreaming = false);
-    });
   }
 
   void _showError(String m) {
@@ -319,7 +327,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   @override
   void dispose() {
-    _ackStreamController.close();
+    if (isMicOpen) engine.triggerStopAudioCapture();
+    _socket?.destroy();
+    _socket = null;
+    _idController.dispose();
+    _passwordController.dispose();
+    _passwordFocus.dispose();
     super.dispose();
   }
 
@@ -405,8 +418,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
                           trailing: IconButton(
                             icon: const Icon(Icons.play_arrow, color: Colors.green),
                             onPressed: () {
+                              // Parola her oturumda değiştiği için kaydedilmez; kullanıcıdan istenir
                               _idController.text = item['id'];
-                              _connectToRemote();
+                              _passwordController.clear();
+                              setState(() => _selectedIndex = 0);
+                              WidgetsBinding.instance.addPostFrameCallback((_) {
+                                if (mounted) _passwordFocus.requestFocus();
+                              });
                             },
                           ),
                         ),
@@ -426,8 +444,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
         children: [
           ScreenViewer(
             engine: engine,
-            ackStream: _ackStreamController.stream,
             currentId: _myId,
+            token: _sessionToken,
             isMicOpen: isMicOpen,
           ),
           Center(
@@ -462,6 +480,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     children: [
                       _statusRow("Senin ID'n", _myId, Colors.blue),
                       const Divider(color: Colors.white10),
+                      Row(
+                        children: [
+                          Expanded(child: _statusRow("Oturum Parolası", _sessionPassword, Colors.amber)),
+                          IconButton(
+                            tooltip: "Parolayı kopyala",
+                            icon: const Icon(Icons.copy, color: Colors.white54, size: 18),
+                            onPressed: () => Clipboard.setData(ClipboardData(text: _sessionPassword)),
+                          ),
+                        ],
+                      ),
+                      const Divider(color: Colors.white10),
                       _statusRow(
                         "Uzak İzleyici",
                         isUserConnected ? "Kullanıcı Bağlandı" : "Bağlantı Bekleniyor...",
@@ -475,8 +504,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     _controlButton(
-                      label: isMicOpen ? "Sesi Kapat" : "Sesi Aç",
-                      icon: isMicOpen ? Icons.mic : Icons.mic_off,
+                      label: isMicOpen ? "Sistem Sesini Kapat" : "Sistem Sesini Aç",
+                      icon: isMicOpen ? Icons.volume_up : Icons.volume_off,
                       color: isMicOpen ? Colors.blue : Colors.redAccent,
                       onPressed: () => _toggleMic(),
                     ),
@@ -563,7 +592,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
             ],
           ),
           const SizedBox(height: 30),
-          _idCard("Senin ID'n", _myId),
+          _idCard("Senin ID'n", _myId.isEmpty ? "..." : _myId),
           const SizedBox(height: 40),
           TextField(
             controller: _idController,
@@ -571,6 +600,20 @@ class _DashboardScreenState extends State<DashboardScreen> {
               border: OutlineInputBorder(),
               hintText: "Bağlanılacak Uzak ID girin",
               prefixIcon: Icon(Icons.search),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _passwordController,
+            focusNode: _passwordFocus,
+            textCapitalization: TextCapitalization.characters,
+            autocorrect: false,
+            enableSuggestions: false,
+            onSubmitted: (_) => _connectToRemote(),
+            decoration: const InputDecoration(
+              border: OutlineInputBorder(),
+              hintText: "Karşı tarafın ekranındaki oturum parolası",
+              prefixIcon: Icon(Icons.lock_outline),
             ),
           ),
           const SizedBox(height: 20),
